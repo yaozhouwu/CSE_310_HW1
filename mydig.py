@@ -4,7 +4,6 @@ import sys
 import time
 from datetime import datetime
 from typing import List, Tuple, Optional, Set
-
 import dns.flags
 import dns.message
 import dns.name
@@ -30,14 +29,14 @@ ROOT_SERVERS_V4 = [
 ]
 
 DEFAULT_TIMEOUT = 2.0
-DEFAULT_RETRIES_PER_NS = 1
+DEFAULT_RETRIES_PER_NS = 2
 MAX_DEPTH = 64
 
 class ResolveError(Exception):
     pass
 
-def make_query(cname: dns.name.Name, rdtype: dns.rdatatype.RdataType) -> dns.message.Message:
-    msg = dns.message.make_query(cname, rdtype, use_edns=True)
+def make_query(name: dns.name.Name, rdtype: dns.rdatatype.RdataType) -> dns.message.Message:
+    msg = dns.message.make_query(name, rdtype, use_edns=True)
     msg.flags &= ~dns.flags.RD
     return msg
 
@@ -74,10 +73,10 @@ def extract_soa(resp: dns.message.Message) -> bool:
             return True
     return False
 
-def first_cname_target(answer: List[dns.rrset.RRset], cname: dns.name.Name) -> Optional[dns.name.Name]:
+def first_cname_target_and_ttl(answer: List[dns.rrset.RRset], name: dns.name.Name) -> Optional[Tuple[dns.name.Name, int]]:
     for rrset in answer:
-        if rrset.rdtype == dns.rdatatype.CNAME and rrset.name == cname:
-            return rrset[0].target
+        if rrset.rdtype == dns.rdatatype.CNAME and rrset.name == name:
+            return rrset[0].target, rrset.ttl
     return None
 
 def collect_a_records(answer: List[dns.rrset.RRset], name: dns.name.Name) -> Tuple[List[Tuple[str, int]], bool]:
@@ -92,13 +91,19 @@ def collect_a_records(answer: List[dns.rrset.RRset], name: dns.name.Name) -> Tup
     return results, found
 
 def resolve_ns_name_to_ips(ns_name: dns.name.Name, timeout: float, retries_per_ns: int) -> List[str]:
-    return resolve_iterative(ns_name, dns.rdatatype.A, timeout=timeout, retries_per_ns=retries_per_ns, allow_cname=True, return_all_as_ips=True)[0]
+    ips, _a_records, _cchain, _final_owner = resolve_iterative(
+        ns_name,
+        dns.rdatatype.A,
+        timeout=timeout,
+        retries_per_ns=retries_per_ns,
+        allow_cname=True,
+    )
+    return ips
 
 def choose_next_nameservers(resp: dns.message.Message, timeout: float, retries_per_ns: int) -> List[str]:
     ips = extract_ipv4_glue(resp)
     if ips:
         return ips
-
     ns_names = extract_ns_names(resp)
     next_ips: List[str] = []
     for nsn in ns_names:
@@ -107,89 +112,87 @@ def choose_next_nameservers(resp: dns.message.Message, timeout: float, retries_p
         except ResolveError:
             continue
     seen: Set[str] = set()
-    unique = [ip for ip in next_ips if not (ip in seen or seen.add(ip))]
-    return unique
+    return [ip for ip in next_ips if not (ip in seen or seen.add(ip))]
 
-def resolve_iterative(cname: dns.name.Name, rdtype: dns.rdatatype.RdataType, timeout: float, retries_per_ns: int, allow_cname: bool, return_all_as_ips: bool = False) -> Tuple[List[str], List[Tuple[str, int]], List[Tuple[str, str]]]:
+def resolve_iterative(name: dns.name.Name, rdtype: dns.rdatatype.RdataType, timeout: float, retries_per_ns: int, allow_cname: bool,) -> Tuple[List[str], List[Tuple[str, int]], List[Tuple[str, str, int]], str]:
     current_ns_ips: List[str] = list(ROOT_SERVERS_V4)
     random.shuffle(current_ns_ips)
     visited: Set[Tuple[str, str, int]] = set()
-    cname_chain: List[Tuple[str, str]] = []
-    name_in_progress = cname
-    for depth in range(MAX_DEPTH):
+    cname_chain: List[Tuple[str, str, int]] = []
+    name_in_progress = name
+
+    for _depth in range(MAX_DEPTH):
         ns_cycle = list(current_ns_ips)
         if not ns_cycle:
             raise ResolveError("no nameservers available at this step")
-        answered = False
+        progressed = False
         for ns_ip in ns_cycle:
             key = (ns_ip, name_in_progress.to_text(), int(rdtype))
             if key in visited:
                 continue
             visited.add(key)
             msg = make_query(name_in_progress, rdtype)
-            last_err = None
-            for attempt in range(retries_per_ns):
+            resp = None
+            for _attempt in range(retries_per_ns):
                 try:
                     resp = send_query(msg, ns_ip, timeout)
                     break
-                except ResolveError as e:
-                    last_err = e
-            else:
+                except ResolveError:
+                    resp = None
+            if resp is None:
                 continue
             rcode = resp.rcode()
             if rcode == dns.rcode.NXDOMAIN:
                 raise ResolveError(f"NXDOMAIN for {name_in_progress.to_text()}")
+            if rcode in (dns.rcode.SERVFAIL, dns.rcode.REFUSED, dns.rcode.FORMERR):
+                continue
             if resp.answer:
                 a_records, found = collect_a_records(resp.answer, name_in_progress)
                 if found:
                     ips = [ip for ip, _ttl in a_records]
-                    return (ips if return_all_as_ips else ips,
-                            a_records,
-                            cname_chain)
-                cn_tgt = first_cname_target(resp.answer, name_in_progress)
-                if cn_tgt is not None:
+                    final_owner = name_in_progress.to_text()
+                    return ips, a_records, cname_chain, final_owner
+
+                cn = first_cname_target_and_ttl(resp.answer, name_in_progress)
+                if cn is not None:
                     if not allow_cname:
                         raise ResolveError("encountered CNAME but CNAME following disabled")
-                    cname_chain.append((name_in_progress.to_text(), cn_tgt.to_text()))
+                    cn_tgt, cn_ttl = cn
+                    cname_chain.append((name_in_progress.to_text(), cn_tgt.to_text(), cn_ttl))
                     name_in_progress = cn_tgt
                     current_ns_ips = list(ROOT_SERVERS_V4)
                     random.shuffle(current_ns_ips)
-                    answered = True
+                    progressed = True
                     break
+
             next_ns_ips = choose_next_nameservers(resp, timeout, retries_per_ns)
             if next_ns_ips:
                 current_ns_ips = next_ns_ips
-                answered = True
+                progressed = True
                 break
+
             if extract_soa(resp):
                 raise ResolveError(f"NODATA for {name_in_progress.to_text()}")
-        if answered:
+
+        if progressed:
             continue
         raise ResolveError("stuck without progress (no answer, no referral)")
+
     raise ResolveError("maximum resolution depth exceeded (possible loop)")
 
 def format_question(name_text: str) -> str:
     return (
-        "\n\t\t\tQUESTION SECTION:\n"
-        f"{name_text:<40}\tIN\tA\n"
+        "QUESTION SECTION:\n"
+        f"{name_text:<44}\tIN\tA\n\n"
     )
-
-def format_answer(name_text: str, a_records: List[Tuple[str, int]]) -> str:
-    if not a_records:
-        return "\n\t\t\tANSWER SECTION:\n"
-    lines = ["\n\t\t\tANSWER SECTION:"]
-    for ip, ttl in a_records:
-        lines.append(f"{name_text:<24}\t{ttl}\tIN\tA\t{ip}")
-    return "\n".join(lines) + "\n"
 
 def main():
     parser = argparse.ArgumentParser(description="mydig: an iterative DNS resolver (A records).")
     parser.add_argument("name", help="domain name to resolve (e.g., www.cnn.com)")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
-                        help=f"per-try timeout in seconds (default {DEFAULT_TIMEOUT})")
-    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES_PER_NS,
-                        help=f"retries per nameserver (default {DEFAULT_RETRIES_PER_NS})")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES_PER_NS)
     args = parser.parse_args()
+
     cname_text = args.name if args.name.endswith(".") else args.name + "."
     try:
         cname = dns.name.from_text(cname_text)
@@ -199,8 +202,8 @@ def main():
 
     started = time.perf_counter()
     try:
-        ips, a_records, cname_chain = resolve_iterative(
-            cname=cname,
+        ips, a_records, cname_chain, final_owner = resolve_iterative(
+            name=cname,
             rdtype=dns.rdatatype.A,
             timeout=args.timeout,
             retries_per_ns=args.retries,
@@ -209,19 +212,17 @@ def main():
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         now = datetime.now().strftime("%a %b %d %H:%M:%S %Y")
 
-        out = format_question(cname.to_text())
+        out = []
+        out.append(format_question(cname.to_text()))
+        out.append("ANSWER SECTION:\n")
+        for alias, cname_tgt, ttl in cname_chain:
+            out.append(f"{alias:<24}\t{ttl}\tIN\tCNAME\t{cname_tgt}\n")
+        for ip, ttl in a_records:
+            out.append(f"{final_owner:<24}\t{ttl}\tIN\tA\t{ip}\n")
+        out.append(f"\nQuery time: {elapsed_ms} msec\n")
+        out.append(f"WHEN: {now}\n")
 
-        out += "\n\t\t\tANSWER SECTION:\n"
-        for alias, cname_tgt in cname_chain:
-            out += f"{alias:<24}\t0\tIN\tCNAME\t{cname_tgt}\n"
-        if a_records:
-            for ip, ttl in a_records:
-                out += f"{cname.to_text():<24}\t{ttl}\tIN\tA\t{ip}\n"
-
-        out += f"\nQuery time: {elapsed_ms} msec\n"
-        out += f"WHEN: {now}\n"
-
-        print(out, end="")
+        sys.stdout.write("".join(out))
         sys.exit(0)
 
     except ResolveError as e:
